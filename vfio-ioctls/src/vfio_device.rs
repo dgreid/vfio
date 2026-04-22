@@ -365,12 +365,31 @@ impl VfioContainer {
 
     fn get_group(&self, group_id: u32) -> Result<Arc<VfioGroup>> {
         // Safe because there's no legal way to break the lock.
+        let hash = self.groups.lock().unwrap();
+        if let Some(entry) = hash.get(&group_id) {
+            return Ok(entry.clone());
+        }
+        drop(hash);
+
+        let group = Arc::new(VfioGroup::new(group_id)?);
+        self.attach_group(group)
+    }
+
+    /// Attach `group` to this container and register it in the groups cache.
+    ///
+    /// Performs the bind / IOMMU-init / hypervisor-attach dance shared by
+    /// both the path-based `get_group` and the fd-based device constructor.
+    /// If another caller already attached a group with the same id while we
+    /// were building `group`, the pre-existing `Arc` is returned and the
+    /// fresh `group` is dropped (which releases its fd).
+    fn attach_group(&self, group: Arc<VfioGroup>) -> Result<Arc<VfioGroup>> {
+        let group_id = group.id();
+
+        // Safe because there's no legal way to break the lock.
         let mut hash = self.groups.lock().unwrap();
         if let Some(entry) = hash.get(&group_id) {
             return Ok(entry.clone());
         }
-
-        let group = Arc::new(VfioGroup::new(group_id)?);
 
         // Bind the new group object to the container.
         vfio_syscall::set_group_container(&group, self)?;
@@ -674,6 +693,11 @@ impl VfioGroup {
     /// * `id`: ID(index) of the VFIO group file.
     fn new(id: u32) -> Result<Self> {
         let group = Self::open_group_file(id)?;
+        Self::from_file(id, group)
+    }
+
+    /// Wrap an existing `/dev/vfio/<id>` `File` and verify the group is viable.
+    fn from_file(id: u32, group: File) -> Result<Self> {
         let mut group_status = vfio_group_status {
             argsz: mem::size_of::<vfio_group_status>() as u32,
             flags: 0,
@@ -1305,6 +1329,64 @@ impl VfioDevice {
     /// * `vfio_ops`: the vfio device wrapper object that the new VFIO device object will bind to.
     pub fn new(sysfspath: &Path, vfio_ops: Arc<dyn VfioOps>) -> Result<Self> {
         let device_info = Self::get_device_info(sysfspath, vfio_ops.clone())?;
+        Self::from_device_info(device_info, sysfspath, vfio_ops)
+    }
+
+    /// Create a new vfio device from an already-opened `/dev/vfio/<N>` group fd.
+    ///
+    /// Callers that already hold an open fd to the VFIO group (for example a
+    /// fd received over SCM_RIGHTS from a privileged helper) can use this
+    /// constructor instead of [`VfioDevice::new`]. Unlike `new`, this path
+    /// does not call `open(2)` on the group device node.
+    ///
+    /// `sysfspath` is still required for two reasons:
+    ///
+    /// * `VFIO_GROUP_GET_DEVICE_FD` takes the device bus-address string
+    ///   (e.g. "0000:00:02.0"), which is taken from the final path component
+    ///   of `sysfspath`.
+    /// * The group id (used to de-duplicate groups attached to the same
+    ///   container) is read from `<sysfspath>/iommu_group`.
+    ///
+    /// The following ioctls are still issued against `group_fd`, matching the
+    /// steps [`VfioDevice::new`] performs when it opens the group itself:
+    ///
+    /// * `VFIO_GROUP_GET_STATUS` to verify the group is viable.
+    /// * `VFIO_GROUP_SET_CONTAINER` to attach the group to `container`, if it
+    ///   is not already attached.
+    /// * `VFIO_GROUP_GET_DEVICE_FD` to obtain the device fd.
+    ///
+    /// If another group with the same id is already attached to `container`,
+    /// `group_fd` is closed and the pre-existing attachment is reused (the
+    /// kernel refuses to attach the same group twice, so taking a fresh fd
+    /// for an already-attached group is harmless; the existing attachment's
+    /// fd is the one kept).
+    ///
+    /// # Parameters
+    /// * `group_fd`: an owned file descriptor referring to `/dev/vfio/<N>`
+    ///   where N is the iommu group id of the device named by `sysfspath`.
+    /// * `sysfspath`: the device's sysfs path, used to derive the group id
+    ///   and the bus-address string passed to `VFIO_GROUP_GET_DEVICE_FD`.
+    /// * `container`: the VFIO container to attach the group to.
+    #[cfg(all(target_os = "linux", not(test)))]
+    pub fn from_group_fd(
+        group_fd: std::os::unix::io::OwnedFd,
+        sysfspath: &Path,
+        container: Arc<VfioContainer>,
+    ) -> Result<Self> {
+        let group_id = Self::get_group_id_from_path(sysfspath)?;
+        let group = Arc::new(VfioGroup::from_file(group_id, File::from(group_fd))?);
+        let group = container.attach_group(group)?;
+        let device_info = group.get_device(sysfspath)?;
+
+        let vfio_ops: Arc<dyn VfioOps> = container;
+        Self::from_device_info(device_info, sysfspath, vfio_ops)
+    }
+
+    fn from_device_info(
+        device_info: VfioDeviceInfo,
+        sysfspath: &Path,
+        vfio_ops: Arc<dyn VfioOps>,
+    ) -> Result<Self> {
         let regions = device_info.get_regions()?;
         let irqs = device_info.get_irqs()?;
 

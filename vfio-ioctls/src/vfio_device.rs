@@ -204,6 +204,25 @@ pub trait VfioOps: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any {
         unimplemented!()
     }
+
+    /// Recover the concrete [`Arc<VfioContainer>`] behind an erased
+    /// `Arc<dyn VfioOps>`, if the backend is a legacy VFIO container.
+    ///
+    /// Callers (e.g. cloud-hypervisor) that have an
+    /// `Arc<dyn VfioOps>` in hand but need to call
+    /// [`VfioDevice::from_group_fd`] (which takes a concrete
+    /// `Arc<VfioContainer>`) have no safe downcast path today.
+    /// `as_any` only yields `&dyn Any`, not `Arc<dyn Any>`, so the
+    /// caller cannot reconstruct a cloned `Arc<VfioContainer>` from
+    /// it.
+    ///
+    /// The default implementation returns `None`. [`VfioContainer`]
+    /// overrides it to return `Some(self)`; other `VfioOps` backends
+    /// (for example the cdev/iommufd path) leave the default in
+    /// place so the caller can take a non-container fallback.
+    fn as_arc_container(self: Arc<Self>) -> Option<Arc<VfioContainer>> {
+        None
+    }
 }
 
 struct VfioCommon {
@@ -662,6 +681,10 @@ impl VfioOps for VfioContainer {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn as_arc_container(self: Arc<Self>) -> Option<Arc<VfioContainer>> {
+        Some(self)
     }
 }
 

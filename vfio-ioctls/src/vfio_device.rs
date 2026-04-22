@@ -291,6 +291,38 @@ impl VfioContainer {
             .open("/dev/vfio/vfio")
             .map_err(VfioError::OpenContainer)?;
 
+        Self::from_file(container, device_fd)
+    }
+
+    /// Create a container wrapper object from an existing file descriptor
+    /// referring to `/dev/vfio/vfio`.
+    ///
+    /// Callers that already hold an open fd to the VFIO container (for
+    /// example, a fd received over SCM_RIGHTS from a privileged helper
+    /// process that is unable or unwilling to grant filesystem access to
+    /// `/dev/vfio/vfio`) can use this constructor instead of
+    /// [`VfioContainer::new`] to avoid re-opening the device node.
+    ///
+    /// The passed-in fd must refer to a VFIO container (i.e. be the result
+    /// of `open("/dev/vfio/vfio")` in some process). The same API-version
+    /// and `VFIO_TYPE1v2_IOMMU` extension checks performed by
+    /// [`VfioContainer::new`] are still applied, so a bogus fd will be
+    /// rejected before the resulting `VfioContainer` is returned.
+    ///
+    /// # Arguments
+    /// * `container_fd`: an owned file descriptor referring to
+    ///   `/dev/vfio/vfio`.
+    /// * `device_fd`: an optional file handle of the hypervisor VFIO device,
+    ///   as in [`VfioContainer::new`].
+    #[cfg(target_os = "linux")]
+    pub fn from_fd(
+        container_fd: std::os::unix::io::OwnedFd,
+        device_fd: Option<VfioContainerDeviceHandle>,
+    ) -> Result<Self> {
+        Self::from_file(File::from(container_fd), device_fd)
+    }
+
+    fn from_file(container: File, device_fd: Option<VfioContainerDeviceHandle>) -> Result<Self> {
         let container = VfioContainer {
             container,
             common: VfioCommon { device_fd },
